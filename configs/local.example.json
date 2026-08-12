@@ -1,0 +1,38 @@
+{
+  "ray": {
+    "address": "local",
+    "namespace": "prompting-priorities",
+    "batch_size": 1,
+    "max_batch_retries": 1,
+    "actor_max_restarts": 1,
+    "local_num_cpus": 4,
+    "local_num_gpus": 1,
+    "shutdown_on_finish": true
+  },
+  "generation": {
+    "do_sample": true,
+    "temperature": 0.7,
+    "top_k": 50,
+    "top_p": 0.7,
+    "max_new_tokens": 160,
+    "base_seed": 42
+  },
+  "storage": {
+    "ray_subdirectory": "ray_local",
+    "fsync_each_result": false
+  },
+  "models": [
+    {
+      "id": "replace-with-local-model-id",
+      "path": "../models/replace-with-local-model-directory",
+      "revision": "replace-with-model-revision-or-checksum",
+      "cutoff_date": "2023-12-31",
+      "context_window": 8192,
+      "backend": "transformers",
+      "dtype": "bfloat16",
+      "replicas": 1,
+      "num_cpus": 2,
+      "num_gpus": 1
+    }
+  ]
+}

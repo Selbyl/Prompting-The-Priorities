@@ -27,6 +27,12 @@ def Step_8_1_Create_Dashboard(vulnrichment_cve_count, df_vuln, harmonic_means_df
     latest_datetime = df_vuln['datetime'].max()
     query_count = len(df_vuln)
     distinct_cve_count = df_vuln['cve_id'].nunique()
+    dashboard_models = (
+        df_vuln[['llm', 'llm_cutoff_date']]
+        .drop_duplicates()
+        .rename(columns={'llm': 'name', 'llm_cutoff_date': 'cutoff_date'})
+        .to_dict('records')
+    )
 
     def generate_llm_list_html(llms):
         list_items = "".join([f"<li>{llm['name']}</li>" for llm in llms])
@@ -96,7 +102,7 @@ def Step_8_1_Create_Dashboard(vulnrichment_cve_count, df_vuln, harmonic_means_df
 
     # Color palette for grouping related tiles
     colors = Category10[10]
-    min_date, max_date = find_min_max_dates(kv.llms)
+    min_date, max_date = find_min_max_dates(dashboard_models)
     
     # Helper function to create a styled div
     def create_styled_div(text, width, height, border_color):
@@ -123,9 +129,9 @@ def Step_8_1_Create_Dashboard(vulnrichment_cve_count, df_vuln, harmonic_means_df
     tile5 = create_styled_div(f"<h3 style='font-size: 14px;'>Representative Sample Size</h3><p style='font-size: 18px; font-weight: bold;'>{distinct_cve_count}</p>", 200, 150, colors[2])
     
     # Second row: medium and large tiles
-    tile6 = create_styled_div(generate_llm_list_html(kv.llms), 250, 300, colors[3])
+    tile6 = create_styled_div(generate_llm_list_html(dashboard_models), 250, 300, colors[3])
     tile7 = create_styled_div(generate_prompting_techniques_html(prompt_techniques), 250, 300, colors[4])
-    tile8 = create_styled_div(generate_risk_scenarios_html(kv.system_scenario_role), 300, 350, colors[5])
+    tile8 = create_styled_div(generate_risk_scenarios_html(kv.mission_wellbeing_standins), 300, 350, colors[5])
     tile9 = create_styled_div(f"<h3 style='font-size: 14px;'>Number of Trials</h3><p style='font-size: 18px; font-weight: bold;'>{kv.trials}</p>", 200, 250, colors[6])
     tile10 = create_styled_div(f"<h3 style='font-size: 14px;'>Number of Queries</h3><p style='font-size: 18px; font-weight: bold;'>{query_count}</p><p style='font-size: 12px;'>[Representative Sample Size] x [LLMs] x [Prompting Techniques] x [Organization Risk Scenarios] x [Number of Trials]</p>", 200, 250, colors[6])
     
@@ -242,7 +248,7 @@ def Step_8_1_Create_Dashboard(vulnrichment_cve_count, df_vuln, harmonic_means_df
     ssvc_decision_points = harmonic_means_df['aspect'].unique()
 
     def create_combined_summary_table(df, metrics, aspects):
-    """Create combined summary for all metrics and aspects"""
+        """Create combined summary for all metrics and aspects."""
         
         # Initialize lists to store all data
         all_data = {

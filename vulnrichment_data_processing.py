@@ -128,7 +128,11 @@ def Step_1_1_Import_Vulnrichment(input_directory, file_dump_directory):
     
     return df
 
-def Step_1_2_Clean_Vulnrichment(df: pd.DataFrame, file_dump_directory: str) -> pd.DataFrame:
+def Step_1_2_Clean_Vulnrichment(
+    df: pd.DataFrame,
+    file_dump_directory: str,
+    llms: list[dict] | None = None,
+) -> pd.DataFrame:
     cprint("Step_1_2_Clean_Vulnrichment","magenta")
     
     # Remove pipes used for joins in Step_1_1
@@ -154,8 +158,10 @@ def Step_1_2_Clean_Vulnrichment(df: pd.DataFrame, file_dump_directory: str) -> p
         'vulnrichment_ssvc_technical_impact',
     ]]
     
-    # Convert cutoff dates to datetime objects
-    cutoff_dates = [datetime.strptime(item['cutoff_date'], '%Y-%m-%d') for item in kv.llms]
+    # Convert the explicitly configured local-model cutoff dates to datetimes.
+    if not llms:
+        raise ValueError("At least one configured local model is required")
+    cutoff_dates = [datetime.strptime(item['cutoff_date'], '%Y-%m-%d') for item in llms]
     min_date = min(cutoff_dates).replace(tzinfo=pytz.UTC)
     max_date = max(cutoff_dates).replace(tzinfo=pytz.UTC)
     

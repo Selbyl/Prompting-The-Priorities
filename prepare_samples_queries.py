@@ -193,7 +193,7 @@ def Step_4_3_Generate_Queries(df, trials, llms, approach, file_dump_directory):
         for app in approach:
             for llm in llms:
                 for prompt_technique, prompt_technique_content in prompt_techniques.items():
-                    for scenario in system_scenario_role:
+                    for scenario in kv.mission_wellbeing_standins:
                         for t in range(trials):
                             # Create a new record for this combination
                             new_record = base_record.copy()

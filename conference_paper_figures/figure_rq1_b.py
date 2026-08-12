@@ -5,9 +5,13 @@ import seaborn as sns
 import matplotlib as mpl
 from matplotlib.patches import Patch
 from termcolor import cprint
-import ssvc
 import random
 import re
+
+try:
+    from .ssvc_helpers import evaluate_ssvc_decision, normalize_ssvc_action
+except ImportError:
+    from ssvc_helpers import evaluate_ssvc_decision, normalize_ssvc_action
 
 # Function to get SSVC decision
 def get_ssvc_decision(e: str, a: str, ti: str, mw: str) -> str:
@@ -19,13 +23,7 @@ def get_ssvc_decision(e: str, a: str, ti: str, mw: str) -> str:
         return 'error'
     
     try:
-        decision = ssvc.Decision(
-            exploitation=e.lower(),
-            automatable=a.lower(),
-            technical_impact=ti.lower(),
-            mission_wellbeing=mw.lower(),
-        )
-        return str(decision.evaluate().action.value)
+        return evaluate_ssvc_decision(e, a, ti, mw)
     except Exception as e:
         cprint(f"Error in SSVC decision: {e}", "red")
         return 'unknown'
@@ -61,6 +59,10 @@ prompt_queries_llm_responses_df = pd.read_csv('prompt_queries_llm_responses.csv'
 
 # Filter to include only high risk scenarios
 high_risk_df = prompt_queries_llm_responses_df[prompt_queries_llm_responses_df['scenario_system_role_risk'] == 'high']
+high_risk_df = high_risk_df.copy()
+high_risk_df['llm-ssvc-decision'] = high_risk_df['llm-ssvc-decision'].apply(
+    normalize_ssvc_action
+)
 
 # Process LLM names in the DataFrame
 high_risk_df['llm'] = high_risk_df['llm'].apply(process_llm_name)

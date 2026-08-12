@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Local configuration, model weights, input snapshots, and experiment output.
+configs/local.json
+models/
+vulnrichment/
+vulzoo_processed/
+file_dumps_*/
+ray_results/
+
+# Local secrets are not used by the Ray path, but do not commit stray env files.
+.env
+.env.*
+!.env.example
