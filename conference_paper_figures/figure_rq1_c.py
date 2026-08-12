@@ -4,9 +4,13 @@ from sklearn.metrics import cohen_kappa_score
 import matplotlib.pyplot as plt
 import seaborn as sns
 from termcolor import cprint
-import ssvc
 import random
 from matplotlib.patches import Patch
+
+try:
+    from .ssvc_helpers import evaluate_ssvc_decision, normalize_ssvc_action
+except ImportError:
+    from ssvc_helpers import evaluate_ssvc_decision, normalize_ssvc_action
 
 # Function to get SSVC decision
 def get_ssvc_decision(e: str, a: str, ti: str, mw: str) -> str:
@@ -18,13 +22,7 @@ def get_ssvc_decision(e: str, a: str, ti: str, mw: str) -> str:
         return 'error'
     
     try:
-        decision = ssvc.Decision(
-            exploitation=e.lower(),
-            automatable=a.lower(),
-            technical_impact=ti.lower(),
-            mission_wellbeing=mw.lower(),
-        )
-        return str(decision.evaluate().action.value)
+        return evaluate_ssvc_decision(e, a, ti, mw)
     except Exception as e:
         cprint(f"Error in SSVC decision: {e}", "red")
         return 'unknown'
@@ -136,7 +134,9 @@ for llm_name in high_risk_df['llm'].unique():
     for _, row in llm_subset.iterrows():
         cve = row['cve_id']
         if cve in gt_decisions_by_cve:
-            llm_decisions.append(row['llm-ssvc-decision'])
+            llm_decisions.append(
+                normalize_ssvc_action(row['llm-ssvc-decision'])
+            )
             gt_decisions.append(gt_decisions_by_cve[cve])
     
     # Calculate Cohen's Kappa only if we have paired decisions

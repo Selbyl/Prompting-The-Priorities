@@ -1,93 +1,171 @@
-# ========================================================================================
-# Import modules and environment variables
-# ========================================================================================
-from module_env_import import *
-from prompting_technique_templates import prompt_techniques
-import key_variables as kv
+"""Run the Prompting the Priorities experiment on a local Ray cluster."""
 
-# ========================================================================================
-# Import script files
-# ========================================================================================
-import vulnrichment_data_processing as vrdp
-import vulzoo_data_processing as vzdp
-import prepare_samples_queries as psq
-import openrouter_api_call as oac
+from __future__ import annotations
+
+import argparse
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
 import clean_llm_response as clr
 import evaluate_llm_performance as elp
+import key_variables as kv
+import prepare_samples_queries as psq
+import ray_local_inference as rli
+import vulnrichment_data_processing as vrdp
+import vulzoo_data_processing as vzdp
+from local_inference_config import (
+    CONFIG_ENV_VAR,
+    LocalInferenceConfig,
+    load_local_inference_config,
+)
 
-# ========================================================================================
-# Initialise and run
-# ========================================================================================
 
-# VULNRICHMENT and VULZOO directories
-vulnrichment_directory = "vulnrichment"
-vulzoo_directory = "vulzoo_processed"
-    
-# Create a folder to capture CSVs of dataframes from each step
-current_time = datetime.now().strftime("%Y%m%d-%H%M") 
-folder_name = f"file_dumps_{current_time}"
-os.makedirs(folder_name, exist_ok=True)
+def run_pipeline(
+    config: LocalInferenceConfig,
+    output_directory: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """Run the original analysis stages with Ray-backed local inference."""
 
-# ========================================================================================
-# Step 1: VULNRICHMENT Processing
+    local_models = config.experiment_models()
+    run_id = os.getenv("PROMPTING_PRIORITIES_RUN_ID")
+    if not run_id:
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        os.environ["PROMPTING_PRIORITIES_RUN_ID"] = run_id
 
-Step_1_1_Import_Vulnrichment_df = vrdp.Step_1_1_Import_Vulnrichment(vulnrichment_directory,folder_name)
-Step_1_2_Clean_Vulnrichment_df = vrdp.Step_1_2_Clean_Vulnrichment(Step_1_1_Import_Vulnrichment_df,folder_name)
+    folder = Path(output_directory or f"file_dumps_{run_id}").resolve()
+    folder.mkdir(parents=True, exist_ok=True)
 
-cve_list = Step_1_2_Clean_Vulnrichment_df['cve_id'].unique()
-vulnrichment_cve_count = Step_1_2_Clean_Vulnrichment_df['cve_id'].nunique()
+    vulnrichment_directory = os.getenv(
+        "PROMPTING_PRIORITIES_VULNRICHMENT_DIRECTORY", "vulnrichment"
+    )
+    vulzoo_directory = os.getenv(
+        "PROMPTING_PRIORITIES_VULZOO_DIRECTORY", "vulzoo_processed"
+    )
 
-# ========================================================================================
-# Step 2: VulZoo Processing
+    # Step 1: process Vulnrichment ground truth.
+    step_1_1 = vrdp.Step_1_1_Import_Vulnrichment(
+        vulnrichment_directory, str(folder)
+    )
+    step_1_2 = vrdp.Step_1_2_Clean_Vulnrichment(
+        step_1_1,
+        str(folder),
+        local_models,
+    )
+    cve_list = step_1_2["cve_id"].unique()
 
-Step_2_1_Import_Vulzoo_df = vzdp.Step_2_1_Import_Vulzoo(vulzoo_directory)
+    # Step 2: process the local VulZoo snapshot.
+    step_2_1 = vzdp.Step_2_1_Import_Vulzoo(vulzoo_directory)
+    _step_2_2 = vzdp.Step_2_2_Process_Attack(step_2_1)
+    step_2_3 = vzdp.Step_2_3_Process_AttackKB(step_2_1)
+    step_2_4 = vzdp.Step_2_4_Process_Bugtraq(step_2_1)
+    _step_2_5 = vzdp.Step_2_5_Process_Capec(step_2_1)
+    step_2_6 = vzdp.Step_2_6_Process_KEV(step_2_1)
+    step_2_7 = vzdp.Step_2_7_Process_CVE(step_2_1)
+    _step_2_8 = vzdp.Step_2_8_Process_CWE(step_2_1)
+    step_2_9 = vzdp.Step_2_9_Process_Exploit(step_2_1)
+    step_2_10 = vzdp.Step_2_10_Process_FullDisclosure(step_2_1)
+    step_2_11 = vzdp.Step_2_11_Process_LinuxVulnerabilities(step_2_1)
+    step_2_12 = vzdp.Step_2_12_Process_OSS(step_2_1)
+    step_2_13 = vzdp.Step_2_13_Process_Patch(step_2_1)
+    step_2_14 = vzdp.Step_2_14_Process_ZDI(step_2_1)
+    step_2_15 = vzdp.Step_2_15_Merge_Cleaned_Vulzoo(
+        step_2_3,
+        step_2_4,
+        step_2_6,
+        step_2_7,
+        step_2_9,
+        step_2_10,
+        step_2_11,
+        step_2_12,
+        step_2_13,
+        step_2_14,
+        cve_list,
+    )
 
-Step_2_2_Process_Attack_df = vzdp.Step_2_2_Process_Attack(Step_2_1_Import_Vulzoo_df)
-Step_2_3_Process_AttackKB_df = vzdp.Step_2_3_Process_AttackKB(Step_2_1_Import_Vulzoo_df)
-Step_2_4_Process_Bugtraq_df = vzdp.Step_2_4_Process_Bugtraq(Step_2_1_Import_Vulzoo_df)
-Step_2_5_Process_Capec_df = vzdp.Step_2_5_Process_Capec(Step_2_1_Import_Vulzoo_df)
-Step_2_6_Process_KEV_df = vzdp.Step_2_6_Process_KEV(Step_2_1_Import_Vulzoo_df)
-Step_2_7_Process_CVE_df = vzdp.Step_2_7_Process_CVE(Step_2_1_Import_Vulzoo_df)
-Step_2_8_Process_CWE_df = vzdp.Step_2_8_Process_CWE(Step_2_1_Import_Vulzoo_df)
-Step_2_9_Process_Exploit_df = vzdp.Step_2_9_Process_Exploit(Step_2_1_Import_Vulzoo_df)
-Step_2_10_Process_FullDisclosure_df = vzdp.Step_2_10_Process_FullDisclosure(Step_2_1_Import_Vulzoo_df)
-Step_2_11_Process_LinuxVulnerabilities_df = vzdp.Step_2_11_Process_LinuxVulnerabilities(Step_2_1_Import_Vulzoo_df)
-Step_2_12_Process_OSS_df = vzdp.Step_2_12_Process_OSS(Step_2_1_Import_Vulzoo_df)
-Step_2_13_Process_Patch_df = vzdp.Step_2_13_Process_Patch(Step_2_1_Import_Vulzoo_df)
-Step_2_14_Process_ZDI_df = vzdp.Step_2_14_Process_ZDI(Step_2_1_Import_Vulzoo_df)
+    # Step 3: merge ground truth and vulnerability evidence.
+    step_3_1 = pd.merge(step_2_15, step_1_2, on="cve_id", how="left")
 
-Step_2_15_Merge_Cleaned_Vulzoo_df = vzdp.Step_2_15_Merge_Cleaned_Vulzoo(Step_2_3_Process_AttackKB_df, Step_2_4_Process_Bugtraq_df, Step_2_6_Process_KEV_df, Step_2_7_Process_CVE_df, Step_2_9_Process_Exploit_df, Step_2_10_Process_FullDisclosure_df, Step_2_11_Process_LinuxVulnerabilities_df, Step_2_12_Process_OSS_df, Step_2_13_Process_Patch_df, Step_2_14_Process_ZDI_df, cve_list)
+    # Step 4: sample vulnerabilities and generate the experiment queries.
+    step_4_1 = psq.Step_4_1_Assign_Detail_Levels(step_3_1, str(folder))
+    step_4_2 = psq.Step_4_2_Sample_Detail_Cutoff(step_4_1, 384, str(folder))
+    step_4_3 = psq.Step_4_3_Generate_Queries(
+        step_4_2,
+        kv.trials,
+        local_models,
+        kv.approaches,
+        str(folder),
+    )
 
-# ========================================================================================
-# Step 3: Merge clean VULNRICHMENT and VulZoo
+    # Step 5: Ray distributes local inference; one Ray actor records telemetry.
+    step_5_1 = rli.Step_5_1_Run_LLM_Queries(step_4_3, str(folder), config)
 
-Step_3_1_Merge_Vulnrichment_Vulzoo_df = pd.merge(Step_2_15_Merge_Cleaned_Vulzoo_df,Step_1_2_Clean_Vulnrichment_df,on='cve_id',how='left')  
+    # Step 6: preserve the upstream response-cleaning and SSVC decision contract.
+    step_6_1 = clr.Step_6_1_Clean_LLM_Response(step_5_1, str(folder))
+    step_6_without_unknown = step_6_1[
+        step_6_1["llm-ssvc-decision"] != "unknown"
+    ]
 
-# ========================================================================================
-# Step 4: Select samples and prepare queries
+    # Step 7: evaluate both complete results and the filtered subset.
+    including_unknown_directory = folder / "Step_7_including_unknown"
+    excluding_unknown_directory = folder / "Step_7_excluding_unknown"
+    including_unknown_directory.mkdir(parents=True, exist_ok=True)
+    excluding_unknown_directory.mkdir(parents=True, exist_ok=True)
 
-Step_4_1_Assign_Detail_Levels_df = psq.Step_4_1_Assign_Detail_Levels(Step_3_1_Merge_Vulnrichment_Vulzoo_df,folder_name)
-Step_4_2_Sample_Detail_Cutoff_df = psq.Step_4_2_Sample_Detail_Cutoff(Step_4_1_Assign_Detail_Levels_df,384,folder_name)
-Step_4_3_Generate_Queries_df= psq.Step_4_3_Generate_Queries(Step_4_2_Sample_Detail_Cutoff_df,kv.trials,kv.llms,kv.approaches,folder_name)
+    step_7_1 = elp.Step_7_1_Evaluate_LLM_Performance(
+        step_6_1, str(including_unknown_directory)
+    )
+    step_7_2 = elp.Step_7_2_Evaluate_Detail_Cutoff_Performance(
+        step_6_1, str(including_unknown_directory)
+    )
+    step_7_1_without_unknown = elp.Step_7_1_Evaluate_LLM_Performance(
+        step_6_without_unknown, str(excluding_unknown_directory)
+    )
+    step_7_2_without_unknown = elp.Step_7_2_Evaluate_Detail_Cutoff_Performance(
+        step_6_without_unknown, str(excluding_unknown_directory)
+    )
 
-# ========================================================================================
-# Step 5: Prepare API call and run queries
+    return {
+        "queries": step_4_3,
+        "raw_results": step_5_1,
+        "clean_results": step_6_1,
+        "clean_results_without_unknown": step_6_without_unknown,
+        "overall_performance": step_7_1,
+        "detail_cutoff_performance": step_7_2,
+        "overall_performance_without_unknown": step_7_1_without_unknown,
+        "detail_cutoff_performance_without_unknown": step_7_2_without_unknown,
+    }
 
-Step_5_1_Run_LLM_Queries_df = oac.Step_5_1_Run_LLM_Queries(Step_4_3_Generate_Queries_df,folder_name,openrouter_url,openrouter_key)
 
-# ========================================================================================
-# Step 6: Clean responses from LLMs, and create a second dataframe without Unknown responses
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run Prompting the Priorities with Ray and local models."
+    )
+    parser.add_argument(
+        "--config",
+        default=os.getenv(CONFIG_ENV_VAR),
+        help="Local inference JSON file (default: configs/local.json).",
+    )
+    parser.add_argument(
+        "--output-directory",
+        help="Run output directory. Reuse it with the same run ID to resume.",
+    )
+    parser.add_argument(
+        "--run-id",
+        help="Stable run ID used for telemetry and resumption.",
+    )
+    return parser.parse_args()
 
-Step_6_Clean_LLM_Response_df = clr.Step_6_Clean_LLM_Response(Step_5_1_Run_LLM_Queries_df,folder_name)
-Step_6_Clean_LLM_Response_Excluding_Unknown_df = Step_6_Clean_LLM_Response_df[Step_6_Clean_LLM_Response_df['llm-ssvc-decision']!='unknown']
 
-# ========================================================================================
-# Step 7: Evaluate LLM performance, both overall, and for detail and cutoff categories. Evaluate for datasets with and without Unknown responses
+def main() -> None:
+    args = parse_args()
+    if args.run_id:
+        os.environ["PROMPTING_PRIORITIES_RUN_ID"] = args.run_id
+    config = load_local_inference_config(args.config)
+    run_pipeline(config, args.output_directory)
 
-# Including unknown responses
-Step_7_1_Evaluate_LLM_Performance_df = elp.Step_7_1_Evaluate_LLM_Performance(Step_6_Clean_LLM_Response_df,folder_name)
-Step_7_2_Pre_Cutoff_Performance_df, Step_7_2_Post_Cutoff_Performance_df, Step_7_2_High_Detail_Performance_df, Step_7_2_Medium_Detail_Performance_df, Step_7_2_Low_Detail_Performance_df = elp.Step_7_2_Evaluate_Detail_Cutoff_Performance(Step_6_Clean_LLM_Response_df,folder_name)
 
-# Excluding unknown responses
-Step_7_1_Evaluate_LLM_Excluding_Unknown_Performance_df = elp.Step_7_1_Evaluate_LLM_Performance(Step_6_Clean_LLM_Response_df,folder_name)
-Step_7_2_Pre_Cutoff_Performance_Excluding_Unknown_df, Step_7_2_Post_Cutoff_Performance_Excluding_Unknown_df, Step_7_2_High_Detail_Performance_Excluding_Unknown_df, Step_7_2_Medium_Detail_Performance_Excluding_Unknown_df, Step_7_2_Low_Detail_Performance_Excluding_Unknown_df = elp.Step_7_2_Evaluate_Detail_Cutoff_Performance(Step_6_Clean_LLM_Response_Excluding_Unknown_df,folder_name)
+if __name__ == "__main__":
+    main()

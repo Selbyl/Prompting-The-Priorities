@@ -10,6 +10,7 @@ import key_variables as kv
 
 def Step_7_1_Evaluate_LLM_Performance(df, file_dump_directory):
     cprint("Step_7_1_Evaluate_LLM_Performance", "magenta")
+    os.makedirs(file_dump_directory, exist_ok=True)
 
     def calculate_metrics(y_true, y_pred):
         """Calculate all required metrics for a single pair of true/predicted values."""
@@ -162,21 +163,25 @@ def Step_7_1_Evaluate_LLM_Performance(df, file_dump_directory):
                 continue
     
     # Create metrics dataframe
-    metrics_df = pd.DataFrame(results)
-    
     base_columns = ['llm', 'prompt', 'trial_number', 'aspect', 
                     'precision', 'recall', 'accuracy', 'f1', 
                     'f2', 'auc_pr', 'mcc']
-        
-    metrics_df = metrics_df[base_columns]
+    metrics_df = pd.DataFrame(results, columns=base_columns)
 
     # Calculate harmonic means across trials
     metric_columns = ['precision', 'recall', 'accuracy', 'f1', 'f2', 'auc_pr', 'mcc']
-    
-    # Group by llm, prompt, and aspect to calculate harmonic means
-    harmonic_means_df = metrics_df.groupby(['llm', 'prompt', 'aspect']).apply(
-        calculate_harmonic_mean, metric_columns=metric_columns
-    ).reset_index()
+    harmonic_columns = ['llm', 'prompt', 'aspect'] + [
+        f'{column}_harmonic_mean' for column in metric_columns
+    ]
+
+    if metrics_df.empty:
+        harmonic_means_df = pd.DataFrame(columns=harmonic_columns)
+    else:
+        # Group by llm, prompt, and aspect to calculate harmonic means
+        harmonic_means_df = metrics_df.groupby(['llm', 'prompt', 'aspect']).apply(
+            calculate_harmonic_mean, metric_columns=metric_columns
+        ).reset_index()
+        harmonic_means_df = harmonic_means_df[harmonic_columns]
     
     # Save harmonic means
     harmonic_means_path = os.path.join(file_dump_directory, "Step_7_1_Evaluate_LLM_Performance.csv")
@@ -188,6 +193,7 @@ def Step_7_1_Evaluate_LLM_Performance(df, file_dump_directory):
 
 def Step_7_2_Evaluate_Detail_Cutoff_Performance(df, file_dump_directory):
     cprint("Step_7_2_Evaluate_Detail_Cutoff_Performance", "magenta")
+    os.makedirs(file_dump_directory, exist_ok=True)
 
     def calculate_metrics(y_true, y_pred):
         """Calculate all required metrics for a single pair of true/predicted values."""
@@ -349,34 +355,32 @@ def Step_7_2_Evaluate_Detail_Cutoff_Performance(df, file_dump_directory):
                     print(f"Error message: {str(e)}")
                     continue
         
-        # Create metrics dataframe
-        metrics_df = pd.DataFrame(results)
-                
         base_columns = ['llm', 'prompt', 'trial_number', 'aspect', 
                         'precision', 'recall', 'accuracy', 'f1', 
                         'f2', 'auc_pr', 'mcc']
-                
-        metrics_df = metrics_df[base_columns]
+        metrics_df = pd.DataFrame(results, columns=base_columns)
 
         # Calculate harmonic means across trials
         metric_columns = ['precision', 'recall', 'accuracy', 'f1', 'f2', 'auc_pr', 'mcc']
-        
-        # Group by llm, prompt, and aspect to calculate harmonic means
-        harmonic_means_df = metrics_df.groupby(['llm', 'prompt', 'aspect']).apply(
-            calculate_harmonic_mean, metric_columns=metric_columns
-        ).reset_index()
+        harmonic_columns = ['llm', 'prompt', 'aspect'] + [
+            f'{column}_harmonic_mean' for column in metric_columns
+        ]
+
+        if metrics_df.empty:
+            harmonic_means_df = pd.DataFrame(columns=harmonic_columns)
+        else:
+            # Group by llm, prompt, and aspect to calculate harmonic means
+            harmonic_means_df = metrics_df.groupby(['llm', 'prompt', 'aspect']).apply(
+                calculate_harmonic_mean, metric_columns=metric_columns
+            ).reset_index()
+            harmonic_means_df = harmonic_means_df[harmonic_columns]
 
         return harmonic_means_df
-
-    # Create a folder to capture CSVs of dataframes from each step
-    current_time = datetime.now().strftime("%Y%m%d-%H%M") 
-    folder_name = f"file_dumps_{current_time}"
-    os.makedirs(folder_name, exist_ok=True)
 
     def analyze_dataframe_by_columns(df, file_dump_directory):
         # Analysis for cutoff_status
         cutoff_results = {}
-        for status in df['cutoff_status'].unique():
+        for status in ('pre_cutoff', 'post_cutoff'):
             filtered_df = df[df['cutoff_status'] == status]
             result_df = evaluate_detail_cutoff_performance(
                 filtered_df, 
@@ -386,7 +390,7 @@ def Step_7_2_Evaluate_Detail_Cutoff_Performance(df, file_dump_directory):
         
         # Analysis for data_level
         level_results = {}
-        for level in df['data_level'].unique():
+        for level in ('high_detail', 'medium_detail', 'low_detail'):
             filtered_df = df[df['data_level'] == level]
             result_df = evaluate_detail_cutoff_performance(
                 filtered_df, 
@@ -396,46 +400,48 @@ def Step_7_2_Evaluate_Detail_Cutoff_Performance(df, file_dump_directory):
         
         return cutoff_results, level_results
     
-    cutoff_results, level_results = analyze_dataframe_by_columns(df, folder_name)
+    cutoff_results, level_results = analyze_dataframe_by_columns(
+        df, file_dump_directory
+    )
 
     # Access harmonic mean results
-    pre_cutoff_performance = cutoff_results['results_cutoff_pre_cutoff'][1]
-    post_cutoff_performance = cutoff_results['results_cutoff_post_cutoff'][1]
-    high_detail_performance = level_results['results_level_high_detail'][1]
-    medium_detail_performance = level_results['results_level_medium_detail'][1]
-    low_detail_performance = level_results['results_level_low_detail'][1]
+    pre_cutoff_performance = cutoff_results['results_cutoff_pre_cutoff']
+    post_cutoff_performance = cutoff_results['results_cutoff_post_cutoff']
+    high_detail_performance = level_results['results_level_high_detail']
+    medium_detail_performance = level_results['results_level_medium_detail']
+    low_detail_performance = level_results['results_level_low_detail']
 
     # Export pre-cutoff results
     pre_cutoff_performance.to_csv(
-        'Step_7_2_Pre_Cutoff_Performance.tsv', 
+        os.path.join(file_dump_directory, 'Step_7_2_Pre_Cutoff_Performance.tsv'),
         sep='\t',
         index=False
     )
 
     # Export post-cutoff results
     post_cutoff_performance.to_csv(
-        'Step_7_2_Post_Cutoff_Performance.tsv', 
+        os.path.join(file_dump_directory, 'Step_7_2_Post_Cutoff_Performance.tsv'),
         sep='\t',
         index=False
     )
 
     # Export high detail results
     high_detail_performance.to_csv(
-        'Step_7_2_High_Detail_Performance.tsv', 
+        os.path.join(file_dump_directory, 'Step_7_2_High_Detail_Performance.tsv'),
         sep='\t',
         index=False
     )
     
     # Export high detail results
     medium_detail_performance.to_csv(
-        'Step_7_2_Medium_Detail_Performance.tsv', 
+        os.path.join(file_dump_directory, 'Step_7_2_Medium_Detail_Performance.tsv'),
         sep='\t',
         index=False
     )
 
     # Export low detail results
     low_detail_performance.to_csv(
-        'Step_7_2_Low_Detail_Performance.tsv', 
+        os.path.join(file_dump_directory, 'Step_7_2_Low_Detail_Performance.tsv'),
         sep='\t',
         index=False
     )

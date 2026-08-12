@@ -4,7 +4,11 @@ import numpy as np
 import seaborn as sns
 import matplotlib as mpl
 from matplotlib.patches import Patch
-import ssvc
+
+try:
+    from .ssvc_helpers import evaluate_ssvc_decision, normalize_ssvc_action
+except ImportError:
+    from ssvc_helpers import evaluate_ssvc_decision, normalize_ssvc_action
 
 # Configure matplotlib for high-quality output
 mpl.rcParams['pdf.fonttype'] = 42  # Ensures fonts are embedded properly
@@ -28,19 +32,16 @@ def get_ssvc_decision(e: str, a: str, ti: str, mw: str) -> str:
         return 'error'
     
     try:
-        decision = ssvc.Decision(
-            exploitation=e.lower(),
-            automatable=a.lower(),
-            technical_impact=ti.lower(),
-            mission_wellbeing=mw.lower(),
-        )
-        return str(decision.evaluate().action.value)
+        return evaluate_ssvc_decision(e, a, ti, mw)
     except Exception as e:
         print(f"Error in SSVC decision: {e}")
         return 'unknown'
 
 # Load the data
 prompt_queries_llm_responses_df = pd.read_csv('prompt_queries_llm_responses.csv', delimiter='\t')
+prompt_queries_llm_responses_df['llm-ssvc-decision'] = prompt_queries_llm_responses_df[
+    'llm-ssvc-decision'
+].apply(normalize_ssvc_action)
 
 # Define the severity order for SSVC decisions
 severity_order = ['error', 'unknown', 'Track', 'Track*', 'Attend', 'Act']

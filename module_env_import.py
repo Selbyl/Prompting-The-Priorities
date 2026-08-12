@@ -1,10 +1,8 @@
 # System Modules
 import os
-from dotenv import load_dotenv
 import ssvc
 import json
 import re
-import requests
 import gc
 import pytz
 import ast
@@ -15,10 +13,6 @@ from datetime import datetime
 import pandas as pd
 import numpy as np
 from math import pi
-
-# Concurrent task processing modules
-import multiprocessing
-from functools import partial
 
 # Model Evaluation Modules
 from sklearn.metrics import precision_score, recall_score, accuracy_score, fbeta_score, average_precision_score, matthews_corrcoef, f1_score
@@ -32,8 +26,3 @@ from bokeh.models import ColumnDataSource, DataTable, TableColumn, FactorRange, 
 from bokeh.palettes import RdYlGn, Category10
 from bokeh.transform import transform, factor_cmap
 from bokeh.layouts import column, row, gridplot
-
-# Env vars
-load_dotenv()
-openrouter_url = os.getenv('OPENROUTER_URL')
-openrouter_key = os.getenv('OPENROUTER_KEY')

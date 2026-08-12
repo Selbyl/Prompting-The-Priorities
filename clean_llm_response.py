@@ -57,7 +57,6 @@ def Step_6_1_Clean_LLM_Response(df, file_dump_directory):
                 )
         except (json.JSONDecodeError, AttributeError, IndexError) as e:
             cprint(f"Error processing response: {e}", "red")
-            cprint(text,"cyan")
         
         return ('unknown', 'unknown', 'unknown', 'unknown')
 
@@ -74,7 +73,7 @@ def Step_6_1_Clean_LLM_Response(df, file_dump_directory):
                 exploitation=e,
                 automatable=a,
                 technical_impact=ti,
-                mission_wellbeing=mw,
+                mission_wellbeing_impact=mw,
             )
             return str(decision.evaluate().action.value)
         except Exception as e:
@@ -101,40 +100,30 @@ def Step_6_1_Clean_LLM_Response(df, file_dump_directory):
 
 
     def extract_tokens(response_str):
-        """Safely parse the Python dictionary and extract 'usage' info."""
-        try:
-            # Parse the Python-style dictionary
-            response_dict = ast.literal_eval(response_str)
-            
-            usage = response_dict.get('usage', {})
-            prompt_tokens = usage.get('prompt_tokens', 0)
-            completion_tokens = usage.get('completion_tokens', 0)
-            total_tokens = usage.get('total_tokens', 0)
-            
-            return pd.Series({
-                'prompt_tokens': prompt_tokens,
-                'completion_tokens': completion_tokens,
-                'total_tokens': total_tokens
-            })
-        except (SyntaxError, ValueError) as e:
-            # Fallback: try to convert single quotes to double quotes, then parse as JSON
-            # This is optional, depending on your data. If data is consistently Python syntax,
-            # you may omit the fallback.
+        """Extract usage from JSON envelopes or legacy Python literals."""
+        response_dict = response_str if isinstance(response_str, dict) else None
+
+        if response_dict is None and isinstance(response_str, str):
             try:
-                response_str_json = re.sub(r"(?<!\\)'", '"', response_str)
-                response_dict = json.loads(response_str_json)
-                usage = response_dict.get('usage', {})
-                return pd.Series({
-                    'prompt_tokens': usage.get('prompt_tokens', 0),
-                    'completion_tokens': usage.get('completion_tokens', 0),
-                    'total_tokens': usage.get('total_tokens', 0)
-                })
-            except Exception as e:
-                print(f"Error parsing tokens: {e}")
-                return pd.Series({'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
-        except Exception as e:
-            print(f"Unexpected error: {e}")
+                # Ray writes strict JSON. Parsing it first preserves JSON null values and
+                # apostrophes inside strings without lossy quote replacement.
+                response_dict = json.loads(response_str)
+            except (json.JSONDecodeError, TypeError):
+                try:
+                    # Older result files stored the raw response as repr(dict).
+                    response_dict = ast.literal_eval(response_str)
+                except (SyntaxError, ValueError, TypeError) as error:
+                    print(f"Error parsing tokens: {error}")
+
+        if not isinstance(response_dict, dict):
             return pd.Series({'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
+
+        usage = response_dict.get('usage') or {}
+        return pd.Series({
+            'prompt_tokens': usage.get('prompt_tokens', 0) or 0,
+            'completion_tokens': usage.get('completion_tokens', 0) or 0,
+            'total_tokens': usage.get('total_tokens', 0) or 0,
+        })
 
     # Create the new token columns
     df[['prompt_tokens', 'completion_tokens', 'total_tokens']] = df['llm-raw-response'].apply(extract_tokens)
@@ -146,7 +135,7 @@ def Step_6_1_Clean_LLM_Response(df, file_dump_directory):
         'total_tokens'
     ]].astype(int)
 
-    cprint(f"Final dataframe head:\n{df.head()}", "green")
+    cprint(f"Cleaned {len(df)} local inference responses", "green")
 
     # Export results
     output_path = os.path.join(file_dump_directory, "Step_6_1_Clean_LLM_Response.csv")
