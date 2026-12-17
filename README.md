@@ -4,6 +4,32 @@ This fork of [LLM-Vulnerability-Prioritization/Prompting-The-Priorities](https:/
 
 The original repository accompanies _Prompting the Priorities: Evaluating LLMs for Organization-Specific Vulnerability Prioritization_, a workshop paper for the Workshop on AI for Cyber Threat Intelligence (WAITI) at the 2025 Annual Computer Security Applications Conference (ACSAC).
 
+## Windows CUDA timing pilot
+
+Double-click **Run 4090 Pilot.cmd** to time a sample of archived prompts on one local model. The launcher uses `%LOCALAPPDATA%\PTP-Models\venv` first and falls back to the repository's `.venv`. See [Installation](#installation) for the CUDA build. The RTX 4090 pilot used Python 3.11 and the [llama-cpp-python 0.3.25 CUDA 13.0 Windows wheel](https://github.com/abetlen/llama-cpp-python/releases/tag/v0.3.25-cu130).
+
+1. Place both [Qwen2.5-7B-Instruct Q4_K_M GGUF shards](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/tree/bb5d59e06d9551d752d08b292a50eb208b07ab1f) in `%LOCALAPPDATA%\PTP-Models`. Keep their original filenames. The preset uses 98,304 context tokens. Its cutoff date is an unused placeholder because the prompts are already selected. For another GGUF, pass `--config configs/local.json` with one model and one replica.
+2. Put the tab-delimited `LLM-QUERY-RESPONSES.csv` in the checkout root, pass `--csv`, or create the ignored `configs/pilot.local.json` with a local path such as `{"csv":"D:/Data/LLM-QUERY-RESPONSES.csv"}`.
+3. Run one of these commands in PowerShell from the checkout.
+
+```powershell
+# Verify local paths and sample selection without starting inference
+& ".\Run 4090 Pilot.cmd" --prepare-only
+
+# Time the pilot
+& ".\Run 4090 Pilot.cmd"
+
+# Optional full replay of all 41,472 archived queries on one local model
+& ".\Run 4090 Pilot.cmd" --full
+```
+
+The script reads identifiers and system/user prompts from the archived GPT-4o mini cohort. It excludes historical responses and scoring labels. The cohort name selects input rows only. All inference runs through local llama.cpp with CUDA.
+
+The reference archive yields 112 pilot queries across techniques, scenarios, trials and prompt lengths. Each run creates a fresh `file_dumps_pilot_*` directory with responses, Ray telemetry and `timing.json`. Keep these files private. The launcher overwrites `4090-last-run.log` each time.
+
+Use `weighted_hours` for the pilot estimate. It weights mean inference times by user prompt character length bands in the full cohort, adds observed per-query overhead and counts startup and shutdown once. Sparse long-prompt bands can make this estimate noisy. Full replay reports `measured_hours`. Both exclude CSV preparation and downstream evaluation. This replay measures a single model on archived prompts and does not implement the dissertation factorial design.
+
+
 ## How this fork differs
 
 | Area | Original project | This fork |

@@ -17,3 +17,8 @@ ray_results/
 .env
 .env.*
 !.env.example
+
+# Desktop timing pilot inputs and logs
+configs/pilot.local.json
+LLM-QUERY-RESPONSES.csv
+4090-last-run.log
