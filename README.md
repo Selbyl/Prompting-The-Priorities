@@ -1,8 +1,53 @@
-# Prompting the Priorities - local llama.cpp with CUDA
+# Prompting the Priorities on two RX 6900 XT GPUs
 
-This fork of [LLM-Vulnerability-Prioritization/Prompting-The-Priorities](https://github.com/LLM-Vulnerability-Prioritization/Prompting-The-Priorities) runs the vulnerability-prioritization experiment with **local GGUF files, llama.cpp and CUDA**. It does not send prompts, responses, or inference telemetry to OpenRouter or another hosted inference provider.
+This fork of [LLM-Vulnerability-Prioritization/Prompting-The-Priorities](https://github.com/LLM-Vulnerability-Prioritization/Prompting-The-Priorities) runs the vulnerability-prioritization experiment with **local GGUF files and llama.cpp**. It does not send prompts, responses, or inference telemetry to OpenRouter or another hosted inference provider.
 
 The original repository accompanies _Prompting the Priorities: Evaluating LLMs for Organization-Specific Vulnerability Prioritization_, a workshop paper for the Workshop on AI for Cyber Threat Intelligence (WAITI) at the 2025 Annual Computer Security Applications Conference (ACSAC).
+
+## Ubuntu Server 24.04 LTS setup
+
+Use a fresh x86-64 installation and a regular account with sudo access. This branch uses the kernel amdgpu driver and [Mesa RADV](https://docs.mesa3d.org/drivers/radv.html) with [llama.cpp Vulkan](https://github.com/abetlen/llama-cpp-python#installation). No desktop, NVIDIA packages or ROCm installation is needed. The Windows instructions below apply only to the inherited CUDA path.
+
+One local Ray worker reserves two GPUs and requests a 1:1 layer split for one Qwen2.5-7B-Instruct Q4_K_M model. Per-card allocation can differ. Both cards must be visible as distinct RX 6900 XT devices. This setup tests single-model latency and throughput. It does not run two independent copies or assume a twofold speedup.
+
+### 1. Prepare the server
+
+```bash
+sudo apt update
+sudo apt install -y git
+git clone --branch Ubuntu_RX6900XT_Test --single-branch https://github.com/Selbyl/Prompting-The-Priorities.git
+cd Prompting-The-Priorities
+bash setup-ubuntu.sh
+```
+
+If setup adds your user to the render group, log out of all sessions and reconnect, or reboot. Return to the checkout and run `bash setup-ubuntu.sh` again. The script installs build tools and Vulkan packages, builds llama-cpp-python 0.3.25 in .venv, and checks the driver. Ubuntu's Universe repository must be enabled for the build dependencies. For a private checkout use your usual authenticated Git access.
+
+### 2. Check both cards and test generation
+
+```bash
+bash run-radeon.sh check
+bash run-radeon.sh download
+bash run-radeon.sh smoke
+```
+
+The download command fetches both official Qwen GGUF shards (4.68 GB total) at a fixed revision and verifies SHA-256 hashes. Alternatively copy the two original shards into models/ and run the same command to verify existing files. The smoke test needs no dataset. Look for two device UUIDs, positive Vulkan0 and Vulkan1 model buffers, and a generated answer. The worker rejects missing devices, incomplete layer offload and unrecognized placement reports. A successful device check alone does not prove model execution.
+
+If detection fails, inspect `lspci -nnk`, `ls -l /dev/dri/render*`, `id` and `vulkaninfo --summary`. Check that both cards use amdgpu and the account can access both render nodes. The launcher selects only Mesa's Radeon ICD. A headless session may report missing display surface information. If allocation fails, check available VRAM on each card. Reducing context can exclude long prompts and changes comparability.
+
+### 3. Replay the same archived prompts
+
+Transfer your original tab-delimited LLM-QUERY-RESPONSES.csv to the server. The example below assumes it is in the repository root. For a different location pass the quoted absolute CSV path after prepare, pilot or full.
+
+```bash
+bash run-radeon.sh prepare
+bash run-radeon.sh pilot
+# Optional full run after validating the pilot
+bash run-radeon.sh full
+```
+
+Use `tmux new -s radeon` before a long run over SSH. Detach with Ctrl+B then D and reconnect with `tmux attach -t radeon`. Each launch starts a fresh run. To monitor both cards from a second shell, run `watch -n 1 'grep . /sys/class/drm/card*/device/gpu_busy_percent /sys/class/drm/card*/device/mem_info_vram_used'`.
+
+The Ubuntu launcher reuses time_4090.py for the same sampling, generation settings and weighted estimate. The explicit configs/dual-radeon.json selects Vulkan and a 98,304-token context. Its placeholder cutoff is unused for archive replay. Compare weighted_hours, valid responses and gpu_placement in file_dumps_pilot_*/timing.json. The two GPU identifiers and model buffer sizes are also recorded in inference telemetry. Use the same archive and generation settings for the Windows comparison. No Radeon throughput has been measured on this branch yet.
 
 ## Windows CUDA timing pilot
 
@@ -36,7 +81,7 @@ Use `weighted_hours` for the pilot estimate. It weights mean inference times by 
 | --- | --- | --- |
 | Inference | Hosted models through the OpenRouter HTTP API | In-process llama.cpp via llama-cpp-python |
 | Task distribution | A local `multiprocessing.Pool` | Bounded batches scheduled across persistent Ray model actors |
-| Model residency | Managed by an external provider | Each Ray actor loads a model once and keeps it resident on one local NVIDIA GPU |
+| Model residency | Managed by an external provider | One model per actor on a CUDA GPU or split across two Vulkan GPUs |
 | Telemetry | Provider response envelopes plus per-process TSV checkpoints | A single Ray recorder actor writes an idempotent SQLite database and a run manifest on local storage |
 | Recovery | Chunk files rewritten after each request | Stable query IDs allow a run to resume from durable recorded results |
 | Network behavior | Requires an OpenRouter endpoint and API key | No provider endpoint, API key, HTTP inference path, or remote model fallback |
@@ -64,7 +109,7 @@ main.py
 
 Models are processed one at a time by default so every available replica can work on one model without pinning the entire model cohort in GPU memory. At most one batch is queued per actor, which prevents a large configured experiment from flooding Ray's object store.
 
-## Requirements
+## Windows CUDA requirements
 
 - Python 3.11-3.12. The supported SSVC release requires Python 3.11 or newer.
 - An NVIDIA GPU with enough VRAM for all model layers and the configured context per replica.
@@ -75,7 +120,7 @@ Model weights are intentionally not included. Review each model's license before
 
 ## Installation
 
-Create a Python 3.11-3.12 environment and install the project dependencies:
+For Windows CUDA only, create a Python 3.11-3.12 environment and install the project dependencies:
 
 ```powershell
 python -m venv .venv

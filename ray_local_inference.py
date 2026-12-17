@@ -178,11 +178,19 @@ def normalize_ssvc_response(text: str) -> tuple[str, str | None]:
 
 
 class LlamaCppBackend:
-    """One local GGUF per Ray-assigned CUDA device."""
+    """One GGUF on a single CUDA device or a pair of Vulkan devices."""
 
     def __init__(self, model: dict[str, Any]):
         path = Path(model["path"])
-        if model["backend"] != "llama_cpp" or model["num_gpus"] != 1:
+        vulkan = model["backend"] == "llama_cpp_vulkan"
+        if vulkan:
+            if model["num_gpus"] != 2 or model.get("replicas", 1) != 1:
+                raise ValueError("Vulkan needs two GPUs and one replica")
+            from dual_radeon import check_devices
+
+            self.devices = check_devices()
+            os.environ["GGML_VK_VISIBLE_DEVICES"] = "0,1"
+        elif model["backend"] != "llama_cpp" or model["num_gpus"] != 1:
             raise ValueError("Only llama_cpp with one CUDA GPU is supported")
         if (
             path.as_posix().startswith("//")
@@ -194,9 +202,15 @@ class LlamaCppBackend:
         import llama_cpp
 
         if not llama_cpp.llama_supports_gpu_offload():
-            raise RuntimeError("Rebuild llama-cpp-python with GGML_CUDA=ON")
+            flag = "GGML_VULKAN" if vulkan else "GGML_CUDA"
+            raise RuntimeError(f"Rebuild llama-cpp-python with {flag}=ON")
         # Generic GPU support also includes Metal and Vulkan. Require evidence
-        # of actual CUDA placement from this model load before reporting ready.
+        # of actual GPU placement from this model load before reporting ready.
+        options = {}
+        if vulkan:
+            options.update(
+                split_mode=llama_cpp.LLAMA_SPLIT_MODE_LAYER, tensor_split=[1.0, 1.0]
+            )
         log = io.StringIO()
         with redirect_stderr(log):
             self.model = llama_cpp.Llama(
@@ -205,14 +219,28 @@ class LlamaCppBackend:
                 n_gpu_layers=-1,
                 main_gpu=0,
                 verbose=True,
+                **options,
             )
         report = log.getvalue()
-        if not (
-            re.search(r"CUDA\d+\s+model buffer size\s*=\s*[1-9]", report)
-            and re.search(r"offloaded ([1-9]\d*)/\1 layers to GPU", report)
+        buffers = dict(
+            re.findall(
+                r"\b(CUDA\d+|Vulkan\d+)\s+model buffer size\s*=\s*(\d+(?:\.\d+)?)\s+MiB",
+                report,
+            )
+        )
+        expected = {"Vulkan0", "Vulkan1"} if vulkan else {"CUDA0"}
+        if (
+            set(buffers) != expected
+            or any(float(size) <= 0 for size in buffers.values())
+            or not re.search(r"offloaded ([1-9]\d*)/\1 layers to GPU", report)
         ):
             self.model.close()
-            raise RuntimeError("Could not verify full llama.cpp CUDA layer offload")
+            raise RuntimeError(
+                f"Cannot verify full offload to {sorted(expected)}. Model buffers in MiB: {buffers}"
+            )
+        if vulkan:
+            self.devices["model_buffers_mib"] = buffers
+            print("Verified dual Vulkan placement:", self.devices, flush=True)
         if not self.model.metadata.get("tokenizer.chat_template"):
             self.model.close()
             raise ValueError("GGUF must include a chat template")
@@ -250,7 +278,9 @@ class LlamaCppBackend:
 def _runtime_context() -> dict[str, str]:
     context = {
         "hostname": platform.node(),
-        "visible_devices": os.getenv("CUDA_VISIBLE_DEVICES", ""),
+        "visible_devices": os.getenv(
+            "GGML_VK_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES", "")
+        ),
         "node_id": "",
         "actor_id": "",
         "task_id": "",
@@ -449,6 +479,7 @@ class LocalModelWorker:
                 "query_id": query_id,
                 "model_id": self.model_config["id"],
                 "model_revision": self.model_config.get("revision", "local"),
+                "gpu_placement": getattr(self.backend, "devices", None),
                 "batch_id": batch_id,
                 "batch_size": batch_size,
                 "attempt": attempt,

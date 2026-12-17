@@ -179,6 +179,8 @@ def main():
         "valid": int((results["ray-status"] == "ok").sum()),
         "queries": len(queries),
     }
+    if "gpu_placement" in warm and isinstance(warm.iloc[0]["gpu_placement"], dict):
+        summary["gpu_placement"] = warm.iloc[0]["gpu_placement"]
     if not args.full:
         observed = results.merge(
             warm, left_on="ray-query-id", right_on="query_id", validate="one_to_one"

@@ -1,0 +1,37 @@
+{
+  "ray": {
+    "address": "local",
+    "namespace": "prompting-priorities",
+    "batch_size": 1,
+    "max_batch_retries": 1,
+    "actor_max_restarts": 1,
+    "local_num_cpus": 4,
+    "local_num_gpus": 2,
+    "shutdown_on_finish": true
+  },
+  "generation": {
+    "do_sample": true,
+    "temperature": 0.7,
+    "top_k": 50,
+    "top_p": 0.7,
+    "max_new_tokens": 160,
+    "base_seed": 42
+  },
+  "storage": {
+    "ray_subdirectory": "ray_local",
+    "fsync_each_result": false
+  },
+  "models": [
+    {
+      "id": "Qwen2.5-7B-Instruct-Q4_K_M-pilot",
+      "path": "../models/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
+      "revision": "bb5d59e06d9551d752d08b292a50eb208b07ab1f",
+      "cutoff_date": "1900-01-01",
+      "context_window": 98304,
+      "backend": "llama_cpp_vulkan",
+      "replicas": 1,
+      "num_cpus": 2,
+      "num_gpus": 2
+    }
+  ]
+}

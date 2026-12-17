@@ -177,8 +177,10 @@ def _parse_model(
         ) from exc
 
     backend = data.get("backend", "llama_cpp")
-    if backend != "llama_cpp":
-        raise ConfigurationError(f"models[{index}].backend must be llama_cpp")
+    if backend not in ("llama_cpp", "llama_cpp_vulkan"):
+        raise ConfigurationError(
+            f"models[{index}].backend must be llama_cpp or llama_cpp_vulkan"
+        )
     if path.suffix.lower() != ".gguf":
         raise ConfigurationError(f"models[{index}].path must identify a .gguf file")
     if "dtype" in data:
@@ -195,7 +197,10 @@ def _parse_model(
     num_gpus = _non_negative_number(
         data.get("num_gpus", 1), f"models[{index}].num_gpus"
     )
-    if num_gpus != 1:
+    if backend == "llama_cpp_vulkan":
+        if num_gpus != 2 or data.get("replicas", 1) != 1:
+            raise ConfigurationError("Dual Vulkan requires one replica and two GPUs")
+    elif num_gpus != 1:
         raise ConfigurationError("Each llama.cpp replica requires exactly one CUDA GPU")
 
     revision = data.get("revision")
@@ -268,6 +273,13 @@ def load_local_inference_config(
     local_num_gpus = ray_data.get("local_num_gpus")
     if local_num_gpus is not None:
         local_num_gpus = _positive_int(local_num_gpus, "ray.local_num_gpus")
+
+    if any(m.backend == "llama_cpp_vulkan" for m in models) and (
+        local_num_gpus != 2 or len(models) != 1
+    ):
+        raise ConfigurationError(
+            "Dual Vulkan requires one model and ray.local_num_gpus=2"
+        )
 
     ray_settings = RaySettings(
         address=address,
