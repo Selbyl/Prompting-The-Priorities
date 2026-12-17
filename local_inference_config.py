@@ -1,24 +1,21 @@
 """Configuration loading and validation for local Ray inference.
 
-The configuration deliberately accepts model directories rather than model hub
+The configuration deliberately accepts local GGUF files rather than model hub
 identifiers or URLs.  This keeps model provisioning outside the application and
 makes accidental network fallbacks impossible.
 """
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 CONFIG_ENV_VAR = "PROMPTING_PRIORITIES_CONFIG"
 DEFAULT_CONFIG_PATH = Path("configs/local.json")
-SUPPORTED_BACKENDS = {"transformers", "fake"}
-SUPPORTED_DTYPES = {"auto", "float16", "bfloat16", "float32"}
 
 
 class ConfigurationError(ValueError):
@@ -49,7 +46,7 @@ def _non_negative_number(value: Any, field: str) -> float:
 def _local_path(value: Any, field: str, base_directory: Path) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ConfigurationError(f"{field} must be a non-empty local path")
-    if "://" in value:
+    if "://" in value or value.replace("\\", "/").startswith("//"):
         raise ConfigurationError(f"{field} must be a local path, not a URL")
 
     path = Path(value).expanduser()
@@ -59,50 +56,9 @@ def _local_path(value: Any, field: str, base_directory: Path) -> Path:
 
 
 def _validate_ray_address(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ConfigurationError("ray.address must be a non-empty string")
-    address = value.strip()
-    if address in {"local", "auto"}:
-        return address
-    if "://" in address:
-        raise ConfigurationError(
-            "ray.address must identify a directly connected private cluster, not a URL"
-        )
-
-    if address.startswith("["):
-        closing_bracket = address.find("]")
-        if closing_bracket < 0 or not address[closing_bracket + 1 :].startswith(":"):
-            raise ConfigurationError(
-                "ray.address must use a literal private IP address and port"
-            )
-        host = address[1:closing_bracket]
-        port = address[closing_bracket + 2 :]
-    else:
-        host, separator, port = address.rpartition(":")
-        if not separator or not host or ":" in host:
-            raise ConfigurationError(
-                "ray.address must use a literal private IP address and port"
-            )
-
-    try:
-        parsed_port = int(port)
-    except ValueError as exc:
-        raise ConfigurationError("ray.address port must be an integer") from exc
-    if not 1 <= parsed_port <= 65535:
-        raise ConfigurationError("ray.address port must be between 1 and 65535")
-
-    try:
-        parsed = ipaddress.ip_address(host)
-    except ValueError as exc:
-        raise ConfigurationError(
-            "ray.address must use a literal private IP address; DNS hostnames "
-            "are not accepted"
-        ) from exc
-    if not (parsed.is_private or parsed.is_loopback or parsed.is_link_local):
-        raise ConfigurationError(
-            "ray.address must use a private, loopback, or link-local address"
-        )
-    return address
+    if value != "local":
+        raise ConfigurationError("ray.address must be local")
+    return value
 
 
 @dataclass(frozen=True)
@@ -111,8 +67,7 @@ class ModelConfig:
     path: Path
     cutoff_date: str
     context_window: int
-    backend: str = "transformers"
-    dtype: str = "auto"
+    backend: str = "llama_cpp"
     replicas: int = 1
     num_cpus: float = 1.0
     num_gpus: float = 1.0
@@ -179,7 +134,7 @@ class LocalInferenceConfig:
     def manifest_dict(self) -> dict[str, Any]:
         return {
             "schema_version": 1,
-            "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "created_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
             "configuration_file": str(self.source_path),
             "models": [model.runtime_dict() for model in self.models],
             "ray": asdict(self.ray),
@@ -206,9 +161,9 @@ def _parse_model(
         raise ConfigurationError(f"models[{index}].id must be a non-empty string")
 
     path = _local_path(data.get("path"), f"models[{index}].path", base_directory)
-    if validate_model_paths and not path.is_dir():
+    if validate_model_paths and not path.is_file():
         raise ConfigurationError(
-            f"models[{index}].path does not exist or is not a directory: {path}"
+            f"models[{index}].path does not exist or is not a file: {path}"
         )
 
     cutoff_date = data.get("cutoff_date")
@@ -221,29 +176,27 @@ def _parse_model(
             f"models[{index}].cutoff_date must use YYYY-MM-DD"
         ) from exc
 
-    backend = data.get("backend", "transformers")
-    if backend not in SUPPORTED_BACKENDS:
+    backend = data.get("backend", "llama_cpp")
+    if backend != "llama_cpp":
+        raise ConfigurationError(f"models[{index}].backend must be llama_cpp")
+    if path.suffix.lower() != ".gguf":
+        raise ConfigurationError(f"models[{index}].path must identify a .gguf file")
+    if "dtype" in data:
         raise ConfigurationError(
-            f"models[{index}].backend must be one of {sorted(SUPPORTED_BACKENDS)}"
-        )
-    dtype = data.get("dtype", "auto")
-    if dtype not in SUPPORTED_DTYPES:
-        raise ConfigurationError(
-            f"models[{index}].dtype must be one of {sorted(SUPPORTED_DTYPES)}"
+            "Remove dtype. Quantization is defined by the GGUF file."
         )
 
-    num_cpus = _non_negative_number(data.get("num_cpus", 1), f"models[{index}].num_cpus")
+    num_cpus = _non_negative_number(
+        data.get("num_cpus", 1), f"models[{index}].num_cpus"
+    )
     if num_cpus == 0:
         raise ConfigurationError(f"models[{index}].num_cpus must be greater than zero")
 
     num_gpus = _non_negative_number(
         data.get("num_gpus", 1), f"models[{index}].num_gpus"
     )
-    if num_gpus > 1:
-        raise ConfigurationError(
-            f"models[{index}].num_gpus cannot exceed 1; this backend does not "
-            "implement tensor-parallel model loading"
-        )
+    if num_gpus != 1:
+        raise ConfigurationError("Each llama.cpp replica requires exactly one CUDA GPU")
 
     revision = data.get("revision")
     if not isinstance(revision, str) or not revision.strip():
@@ -259,7 +212,6 @@ def _parse_model(
             data.get("context_window"), f"models[{index}].context_window"
         ),
         backend=backend,
-        dtype=dtype,
         replicas=_positive_int(data.get("replicas", 1), f"models[{index}].replicas"),
         num_cpus=num_cpus,
         num_gpus=num_gpus,
@@ -315,9 +267,7 @@ def load_local_inference_config(
         local_num_cpus = _positive_int(local_num_cpus, "ray.local_num_cpus")
     local_num_gpus = ray_data.get("local_num_gpus")
     if local_num_gpus is not None:
-        local_num_gpus = _positive_int(
-            local_num_gpus, "ray.local_num_gpus", allow_zero=True
-        )
+        local_num_gpus = _positive_int(local_num_gpus, "ray.local_num_gpus")
 
     ray_settings = RaySettings(
         address=address,
@@ -342,9 +292,7 @@ def load_local_inference_config(
     temperature = _non_negative_number(
         generation_data.get("temperature", 0.7), "generation.temperature"
     )
-    top_p = _non_negative_number(
-        generation_data.get("top_p", 0.7), "generation.top_p"
-    )
+    top_p = _non_negative_number(generation_data.get("top_p", 0.7), "generation.top_p")
     if top_p > 1:
         raise ConfigurationError("generation.top_p must be between 0 and 1")
     generation = GenerationSettings(

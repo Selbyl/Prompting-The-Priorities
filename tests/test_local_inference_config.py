@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,8 +23,8 @@ class LocalInferenceConfigTests(unittest.TestCase):
                             "cutoff_date": "2024-01-01",
                             "context_window": 4096,
                             "revision": "test-checksum",
-                            "backend": "fake",
-                            "num_gpus": 0,
+                            "backend": "llama_cpp",
+                            "num_gpus": 1,
                         }
                     ]
                 }
@@ -34,16 +33,16 @@ class LocalInferenceConfigTests(unittest.TestCase):
         )
         return path
 
-    def test_loads_existing_local_model_directory(self) -> None:
+    def test_loads_existing_local_model_file(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            model = directory / "model"
-            model.mkdir()
+            model = directory / "model.gguf"
+            model.touch()
             config = load_local_inference_config(
-                self._write_config(directory, "model")
+                self._write_config(directory, "model.gguf")
             )
             self.assertEqual(config.models[0].path, model.resolve())
-            self.assertEqual(config.models[0].backend, "fake")
+            self.assertEqual(config.models[0].backend, "llama_cpp")
             self.assertEqual(config.experiment_models()[0]["name"], "local-test-model")
 
     def test_rejects_model_url(self) -> None:
@@ -53,7 +52,7 @@ class LocalInferenceConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationError, "local path"):
                 load_local_inference_config(path, validate_model_paths=False)
 
-    def test_rejects_missing_model_directory(self) -> None:
+    def test_rejects_missing_model_file(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             with self.assertRaisesRegex(ConfigurationError, "does not exist"):
@@ -64,9 +63,9 @@ class LocalInferenceConfigTests(unittest.TestCase):
     def test_rejects_unsafe_storage_subdirectory(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            model = directory / "model"
-            model.mkdir()
-            path = self._write_config(directory, "model")
+            model = directory / "model.gguf"
+            model.touch()
+            path = self._write_config(directory, "model.gguf")
             data = json.loads(path.read_text(encoding="utf-8"))
             data["storage"] = {"ray_subdirectory": "../outside"}
             path.write_text(json.dumps(data), encoding="utf-8")
@@ -76,52 +75,62 @@ class LocalInferenceConfigTests(unittest.TestCase):
     def test_rejects_public_or_url_ray_address(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            model = directory / "model"
-            model.mkdir()
-            path = self._write_config(directory, "model")
+            model = directory / "model.gguf"
+            model.touch()
+            path = self._write_config(directory, "model.gguf")
             for address in (
                 "ray://example.test:10001",
                 "8.8.8.8:6379",
                 "head.internal:6379",
                 "localhost:6379",
+                "auto",
+                "192.168.10.5:6379",
             ):
                 data = json.loads(path.read_text(encoding="utf-8"))
                 data["ray"] = {"address": address}
                 path.write_text(json.dumps(data), encoding="utf-8")
-                with self.subTest(address=address), self.assertRaises(
-                    ConfigurationError
+                with (
+                    self.subTest(address=address),
+                    self.assertRaises(ConfigurationError),
                 ):
                     load_local_inference_config(path)
 
-    def test_accepts_literal_private_ray_address(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            path = self._write_config(directory, "model")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["ray"] = {"address": "192.168.10.5:6379"}
-            path.write_text(json.dumps(data), encoding="utf-8")
-            config = load_local_inference_config(
-                path,
-                validate_model_paths=False,
-            )
-            self.assertEqual(config.ray.address, "192.168.10.5:6379")
+    def test_rejects_other_backends_and_cpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_config(Path(tmp), "model.gguf")
+            data = json.loads(path.read_text())
+            for override in (
+                {"backend": "fake"},
+                {"backend": "transformers"},
+                {"num_gpus": 0},
+                {"num_gpus": 0.5},
+                {"path": "model.bin"},
+            ):
+                with (
+                    self.subTest(override=override),
+                    self.assertRaises(ConfigurationError),
+                ):
+                    path.write_text(
+                        json.dumps({"models": [data["models"][0] | override]})
+                    )
+                    load_local_inference_config(path, validate_model_paths=False)
 
-    def test_auto_address_rejects_environment_override(self) -> None:
+    def test_local_address_rejects_environment_override(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             config = load_local_inference_config(
-                self._write_config(directory, "model"),
+                self._write_config(directory, "model.gguf"),
                 validate_model_paths=False,
             )
             config = type(config)(
                 models=config.models,
-                ray=type(config.ray)(address="auto"),
+                ray=type(config.ray)(address="local"),
                 generation=config.generation,
                 storage=config.storage,
                 source_path=config.source_path,
             )
             with (
-                patch.dict(os.environ, {"RAY_ADDRESS": "8.8.8.8:6379"}),
+                patch("ray_local_inference.os.getenv", return_value="8.8.8.8:6379"),
                 self.assertRaisesRegex(RuntimeError, "RAY_ADDRESS"),
             ):
                 _initialize_ray(config)

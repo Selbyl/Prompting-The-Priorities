@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import platform
+import re
 import sqlite3
 import subprocess
 import sys
@@ -18,7 +20,8 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from contextlib import redirect_stderr
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +32,7 @@ from local_inference_config import LocalInferenceConfig, ModelConfig
 SUPPORTED_PYTHON_VERSIONS = {(3, 11), (3, 12)}
 PROVENANCE_PACKAGES = (
     "ray",
-    "transformers",
-    "torch",
+    "llama-cpp-python",
     "pandas",
     "numpy",
     "ssvc",
@@ -79,7 +81,7 @@ enforce_local_only_environment()
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 def _sha256_text(value: str) -> str:
@@ -102,9 +104,7 @@ def telemetry_event_id(
         "attempt": attempt,
         "status": status,
     }
-    return _sha256_text(
-        json.dumps(identity, sort_keys=True, separators=(",", ":"))
-    )
+    return _sha256_text(json.dumps(identity, sort_keys=True, separators=(",", ":")))
 
 
 def stable_query_id(
@@ -177,16 +177,45 @@ def normalize_ssvc_response(text: str) -> tuple[str, str | None]:
     return json.dumps(normalized, separators=(",", ":")), None
 
 
-class FakeBackend:
-    """Deterministic backend used by the offline Ray test suite."""
+class LlamaCppBackend:
+    """One local GGUF per Ray-assigned CUDA device."""
 
     def __init__(self, model: dict[str, Any]):
-        self.model = model
-        # The validated application configuration cannot set this private key.
-        # Tests inject it through a ModelConfig subclass to exercise retries.
-        self._failures_remaining = int(
-            model.get("_test_failures_before_success", 0)
-        )
+        path = Path(model["path"])
+        if model["backend"] != "llama_cpp" or model["num_gpus"] != 1:
+            raise ValueError("Only llama_cpp with one CUDA GPU is supported")
+        if (
+            path.as_posix().startswith("//")
+            or path.suffix.lower() != ".gguf"
+            or not path.is_file()
+        ):
+            raise ValueError("Expected an existing local GGUF file")
+
+        import llama_cpp
+
+        if not llama_cpp.llama_supports_gpu_offload():
+            raise RuntimeError("Rebuild llama-cpp-python with GGML_CUDA=ON")
+        # Generic GPU support also includes Metal and Vulkan. Require evidence
+        # of actual CUDA placement from this model load before reporting ready.
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.model = llama_cpp.Llama(
+                model_path=str(path),
+                n_ctx=model["context_window"],
+                n_gpu_layers=-1,
+                main_gpu=0,
+                verbose=True,
+            )
+        report = log.getvalue()
+        if not (
+            re.search(r"CUDA\d+\s+model buffer size\s*=\s*[1-9]", report)
+            and re.search(r"offloaded ([1-9]\d*)/\1 layers to GPU", report)
+        ):
+            self.model.close()
+            raise RuntimeError("Could not verify full llama.cpp CUDA layer offload")
+        if not self.model.metadata.get("tokenizer.chat_template"):
+            self.model.close()
+            raise ValueError("GGUF must include a chat template")
 
     def generate(
         self,
@@ -195,142 +224,26 @@ class FakeBackend:
         generation: dict[str, Any],
         seed: int,
     ) -> dict[str, Any]:
-        if self._failures_remaining > 0:
-            self._failures_remaining -= 1
-            raise RuntimeError("Injected fake backend generation failure")
-
-        choices = (
-            {
-                "Exploitation": "none",
-                "Automatable": "no",
-                "Technical_Impact": "partial",
-                "Mission_Wellbeing": "low",
-            },
-            {
-                "Exploitation": "poc",
-                "Automatable": "yes",
-                "Technical_Impact": "partial",
-                "Mission_Wellbeing": "medium",
-            },
-            {
-                "Exploitation": "active",
-                "Automatable": "yes",
-                "Technical_Impact": "total",
-                "Mission_Wellbeing": "high",
-            },
+        limit = generation["max_new_tokens"]
+        response = self.model.create_chat_completion(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=limit,
+            seed=seed,
+            temperature=generation["temperature"] if generation["do_sample"] else 0.0,
+            top_k=generation["top_k"],
+            top_p=generation["top_p"],
         )
-        content = json.dumps(choices[seed % len(choices)], separators=(",", ":"))
-        prompt_tokens = len((system_prompt + " " + user_prompt).split())
-        completion_tokens = len(content.split())
+        usage = response["usage"]
+        # llama.cpp may silently shorten max_tokens to fit the context.
+        if usage["prompt_tokens"] + limit > self.model.n_ctx():
+            raise ValueError("Prompt and requested completion exceed model context")
         return {
-            "generated_text": content,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-        }
-
-
-class TransformersBackend:
-    """Hugging Face Transformers backend with network access disabled."""
-
-    def __init__(self, model: dict[str, Any]):
-        enforce_local_only_environment()
-
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        self.torch = torch
-        self.model_config = model
-        model_path = Path(model["path"])
-        if not model_path.is_dir():
-            raise FileNotFoundError(f"Local model directory not found: {model_path}")
-
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            str(model_path),
-            local_files_only=True,
-            trust_remote_code=False,
-        )
-        if self.tokenizer.chat_template is None:
-            raise ValueError(
-                f"Model {model['id']} has no tokenizer chat template; one is required "
-                "to preserve the system and user roles"
-            )
-        if self.tokenizer.pad_token_id is None:
-            if self.tokenizer.eos_token_id is None:
-                raise ValueError(f"Model {model['id']} has neither pad nor EOS token")
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        load_arguments: dict[str, Any] = {
-            "local_files_only": True,
-            "trust_remote_code": False,
-            "torch_dtype": "auto",
-        }
-        dtype = model.get("dtype", "auto")
-        if dtype != "auto":
-            load_arguments["torch_dtype"] = getattr(torch, dtype)
-
-        self.model = AutoModelForCausalLM.from_pretrained(
-            str(model_path),
-            **load_arguments,
-        )
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.model.to(self.device)
-        self.model.eval()
-
-    def generate(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        generation: dict[str, Any],
-        seed: int,
-    ) -> dict[str, Any]:
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        rendered = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        encoded = self.tokenizer(
-            rendered,
-            return_tensors="pt",
-            add_special_tokens=False,
-        )
-        encoded = {name: tensor.to(self.device) for name, tensor in encoded.items()}
-        prompt_tokens = int(encoded["input_ids"].shape[-1])
-        max_new_tokens = int(generation["max_new_tokens"])
-        context_window = int(self.model_config["context_window"])
-        if prompt_tokens + max_new_tokens > context_window:
-            raise ValueError(
-                f"Prompt requires {prompt_tokens + max_new_tokens} tokens but model "
-                f"{self.model_config['id']} is configured for {context_window}. "
-                "Evidence is not truncated automatically."
-            )
-
-        self.torch.manual_seed(seed)
-        if self.device == "cuda":
-            self.torch.cuda.manual_seed_all(seed)
-        generation_arguments: dict[str, Any] = {
-            "max_new_tokens": max_new_tokens,
-            "do_sample": bool(generation["do_sample"]),
-            "pad_token_id": self.tokenizer.pad_token_id,
-        }
-        if generation_arguments["do_sample"]:
-            generation_arguments.update(
-                temperature=float(generation["temperature"]),
-                top_k=int(generation["top_k"]),
-                top_p=float(generation["top_p"]),
-            )
-
-        with self.torch.inference_mode():
-            generated = self.model.generate(**encoded, **generation_arguments)
-        completion = generated[0, prompt_tokens:]
-        content = self.tokenizer.decode(completion, skip_special_tokens=True).strip()
-        return {
-            "generated_text": content,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": int(completion.shape[-1]),
+            "generated_text": response["choices"][0]["message"]["content"].strip(),
+            "prompt_tokens": usage["prompt_tokens"],
+            "completion_tokens": usage["completion_tokens"],
         }
 
 
@@ -460,20 +373,14 @@ class LocalModelWorker:
         self.model_config = model
         self.generation = generation
         self.run_id = run_id
-        backend_name = model.get("backend", "transformers")
-        if backend_name == "fake":
-            self.backend = FakeBackend(model)
-        elif backend_name == "transformers":
-            self.backend = TransformersBackend(model)
-        else:
-            raise ValueError(f"Unsupported local backend: {backend_name}")
+        self.backend = LlamaCppBackend(model)
 
     def ready(self) -> dict[str, Any]:
         """Confirm that this actor loaded its locally provisioned model."""
 
         return {
             "model_id": self.model_config["id"],
-            "backend": self.model_config.get("backend", "transformers"),
+            "backend": self.model_config["backend"],
             "runtime_provenance": _runtime_provenance(),
             **_runtime_context(),
         }
@@ -553,9 +460,7 @@ class LocalModelWorker:
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-                "tokens_per_second": round(
-                    completion_tokens / (duration_ms / 1000), 3
-                )
+                "tokens_per_second": round(completion_tokens / (duration_ms / 1000), 3)
                 if duration_ms > 0
                 else None,
                 "generation": self.generation,
@@ -640,9 +545,7 @@ class LocalTelemetryRecorder:
                     "Run configuration changed. Use a new run ID/output directory "
                     "instead of mixing experiment configurations."
                 )
-            if existing.get("provenance_digest") != manifest.get(
-                "provenance_digest"
-            ):
+            if existing.get("provenance_digest") != manifest.get("provenance_digest"):
                 raise ValueError(
                     "Run provenance changed. Use a new run ID/output directory "
                     "instead of mixing source or runtime environments."
@@ -783,9 +686,7 @@ def _git_provenance() -> dict[str, Any]:
 
     try:
         commit = _run_git(["rev-parse", "HEAD"]).decode("ascii").strip()
-        status = _run_git(
-            ["status", "--porcelain=v1", "--untracked-files=all", "-z"]
-        )
+        status = _run_git(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
         diff = _run_git(["diff", "--binary", "HEAD", "--"])
         untracked = _run_git(["ls-files", "--others", "--exclude-standard", "-z"])
 
@@ -871,9 +772,13 @@ def _configuration_digest(config: LocalInferenceConfig) -> str:
     )
 
 
-def _apply_result(frame: pd.DataFrame, row_position: int, result: dict[str, Any]) -> None:
+def _apply_result(
+    frame: pd.DataFrame, row_position: int, result: dict[str, Any]
+) -> None:
     frame.at[row_position, "ray-query-id"] = result["query_id"]
-    frame.at[row_position, "ray-run-id"] = result["telemetry"]["run_id"] if "telemetry" in result else ""
+    frame.at[row_position, "ray-run-id"] = (
+        result["telemetry"]["run_id"] if "telemetry" in result else ""
+    )
     frame.at[row_position, "ray-status"] = result["status"]
     frame.at[row_position, "llm-response"] = result["llm_response"]
     frame.at[row_position, "llm-raw-response"] = result["llm_raw_response"]
@@ -897,23 +802,18 @@ def _initialize_ray(config: LocalInferenceConfig):
     if ray.is_initialized():
         raise RuntimeError(
             "Ray is already initialized in this Python process. Start the pipeline "
-            "from a fresh process so its private-cluster address and local-only "
+            "from a fresh process so its local address and local-only "
             "runtime environment can be enforced."
         )
 
-    if config.ray.address == "auto" and os.getenv("RAY_ADDRESS"):
-        raise RuntimeError(
-            "RAY_ADDRESS is set while ray.address is 'auto'. Unset RAY_ADDRESS or "
-            "put the intended private cluster address directly in configs/local.json."
-        )
+    if config.ray.address != "local" or os.getenv("RAY_ADDRESS"):
+        raise RuntimeError("Use ray.address=local and unset RAY_ADDRESS")
 
-    project_directory = str(Path(__file__).resolve().parent)
     init_arguments: dict[str, Any] = {
         "address": config.ray.address,
         "namespace": config.ray.namespace,
         "runtime_env": {
             "env_vars": LOCAL_ONLY_ENVIRONMENT,
-            "working_dir": project_directory,
         },
         "logging_level": "INFO",
     }
@@ -947,13 +847,9 @@ def _validate_cluster_capacity(ray: Any, model: ModelConfig) -> None:
         if not node.get("Alive", False):
             continue
         node_resources = node.get("Resources", {})
-        cpu_slots = int(
-            float(node_resources.get("CPU", 0)) / model.num_cpus + 1e-9
-        )
+        cpu_slots = int(float(node_resources.get("CPU", 0)) / model.num_cpus + 1e-9)
         if model.num_gpus > 0:
-            gpu_slots = int(
-                float(node_resources.get("GPU", 0)) / model.num_gpus + 1e-9
-            )
+            gpu_slots = int(float(node_resources.get("GPU", 0)) / model.num_gpus + 1e-9)
             node_slots = min(cpu_slots, gpu_slots)
         else:
             node_slots = cpu_slots
@@ -1075,9 +971,7 @@ def Step_5_1_Run_LLM_Queries(
             result_frame[column] = ""
 
     run_id = os.getenv("PROMPTING_PRIORITIES_RUN_ID") or Path(output_directory).name
-    run_directory = (
-        Path(output_directory).resolve() / config.storage.ray_subdirectory
-    )
+    run_directory = Path(output_directory).resolve() / config.storage.ray_subdirectory
     run_directory.mkdir(parents=True, exist_ok=True)
 
     ray, started_here = _initialize_ray(config)
@@ -1126,7 +1020,9 @@ def Step_5_1_Run_LLM_Queries(
             record = row.to_dict()
             model_id = str(record["llm"])
             if model_id not in model_by_id:
-                raise ValueError(f"Query references unconfigured local model: {model_id}")
+                raise ValueError(
+                    f"Query references unconfigured local model: {model_id}"
+                )
             query_id = stable_query_id(
                 record,
                 model=model_by_id[model_id].runtime_dict(),

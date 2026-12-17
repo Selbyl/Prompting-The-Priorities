@@ -7,6 +7,7 @@ __pycache__/
 # Local configuration, model weights, input snapshots, and experiment output.
 configs/local.json
 models/
+*.gguf
 vulnrichment/
 vulzoo_processed/
 file_dumps_*/

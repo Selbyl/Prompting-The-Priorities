@@ -1,8 +1,6 @@
 # Supported runtime: Python 3.11-3.12. SSVC 1.2.3 requires Python 3.11+.
-# Ray multi-node clusters should run on Linux.
 ray>=2.40,<3
-transformers>=4.47,<5
-torch>=2.4,<3
+llama-cpp-python>=0.3.16,<0.4
 pandas>=2.2,<3
 numpy>=1.26,<3
 ssvc>=1.2.3,<2

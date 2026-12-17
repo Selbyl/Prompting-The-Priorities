@@ -5,9 +5,9 @@ import os
 import sqlite3
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -21,10 +21,10 @@ from local_inference_config import (
 )
 from ray_local_inference import (
     LOCAL_ONLY_ENVIRONMENT,
-    FakeBackend,
+    LlamaCppBackend,
+    LocalModelWorker,
     LocalTelemetryRecorder,
     Step_5_1_Run_LLM_Queries,
-    TransformersBackend,
     _configuration_digest,
     _driver_failure_event,
     _git_provenance,
@@ -36,6 +36,62 @@ from ray_local_inference import (
     stable_query_id,
     telemetry_event_id,
 )
+
+
+class FakeBackend:
+    """Deterministic backend used by the offline Ray test suite."""
+
+    def __init__(self, model: dict[str, Any]):
+        self.model = model
+        # The validated application configuration cannot set this private key.
+        # Tests inject it through a ModelConfig subclass to exercise retries.
+        self._failures_remaining = int(model.get("_test_failures_before_success", 0))
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        generation: dict[str, Any],
+        seed: int,
+    ) -> dict[str, Any]:
+        if self._failures_remaining > 0:
+            self._failures_remaining -= 1
+            raise RuntimeError("Injected fake backend generation failure")
+
+        choices = (
+            {
+                "Exploitation": "none",
+                "Automatable": "no",
+                "Technical_Impact": "partial",
+                "Mission_Wellbeing": "low",
+            },
+            {
+                "Exploitation": "poc",
+                "Automatable": "yes",
+                "Technical_Impact": "partial",
+                "Mission_Wellbeing": "medium",
+            },
+            {
+                "Exploitation": "active",
+                "Automatable": "yes",
+                "Technical_Impact": "total",
+                "Mission_Wellbeing": "high",
+            },
+        )
+        content = json.dumps(choices[seed % len(choices)], separators=(",", ":"))
+        prompt_tokens = len((system_prompt + " " + user_prompt).split())
+        completion_tokens = len(content.split())
+        return {
+            "generated_text": content,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+
+
+class OfflineWorker(LocalModelWorker):
+    def __init__(self, model, generation, run_id):
+        with patch("ray_local_inference.LlamaCppBackend", FakeBackend):
+            super().__init__(model, generation, run_id)
 
 
 class FailingFakeModelConfig(ModelConfig):
@@ -50,8 +106,8 @@ class FailingFakeModelConfig(ModelConfig):
 class ResponseAndTelemetryTests(unittest.TestCase):
     def test_normalizes_valid_json_embedded_in_text(self) -> None:
         content, error = normalize_ssvc_response(
-            "Result: {\"Exploitation\":\"active\",\"Automatable\":\"yes\","
-            "\"Technical_Impact\":\"total\",\"Mission_Wellbeing\":\"high\"}"
+            'Result: {"Exploitation":"active","Automatable":"yes",'
+            '"Technical_Impact":"total","Mission_Wellbeing":"high"}'
         )
         self.assertIsNone(error)
         self.assertEqual(json.loads(content)["Exploitation"], "active")
@@ -86,7 +142,11 @@ class ResponseAndTelemetryTests(unittest.TestCase):
         self.assertNotEqual(original, stable_query_id(record))
 
     def test_query_id_includes_model_revision_and_generation(self) -> None:
-        record = {"llm": "local-test", "system_role_prompt": "s", "user_role_prompt": "u"}
+        record = {
+            "llm": "local-test",
+            "system_role_prompt": "s",
+            "user_role_prompt": "u",
+        }
         first = stable_query_id(
             record,
             model={"id": "local-test", "revision": "one"},
@@ -323,40 +383,53 @@ class ResponseAndTelemetryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "runtime mismatch"):
             _wait_for_actors_ready(fake_ray, [actor], "local-test")
 
-    def test_transformers_auto_dtype_is_explicit(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            model_path = Path(temporary)
-            tokenizer = MagicMock()
-            tokenizer.chat_template = "{{ messages }}"
-            tokenizer.pad_token_id = 0
-            tokenizer.eos_token_id = 1
+    def test_cuda_placement_and_generation(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, {"llama_cpp": MagicMock()}),
+        ):
+            path = Path(tmp) / "test.gguf"
+            path.touch()
+            config = {
+                "path": path,
+                "backend": "llama_cpp",
+                "num_gpus": 1,
+                "context_window": 512,
+            }
+            lib = sys.modules["llama_cpp"]
+            lib.llama_supports_gpu_offload.return_value = False
+            with self.assertRaises(RuntimeError):
+                LlamaCppBackend(config)
+            lib.llama_supports_gpu_offload.return_value = True
             model = MagicMock()
+            model.n_ctx.return_value = 512
 
-            torch_module = types.ModuleType("torch")
-            torch_module.cuda = MagicMock()
-            torch_module.cuda.is_available.return_value = False
-            transformers_module = types.ModuleType("transformers")
-            transformers_module.AutoTokenizer = MagicMock()
-            transformers_module.AutoTokenizer.from_pretrained.return_value = tokenizer
-            transformers_module.AutoModelForCausalLM = MagicMock()
-            transformers_module.AutoModelForCausalLM.from_pretrained.return_value = model
+            def load(**kwargs):
+                print(report, file=sys.stderr)
+                return model
 
-            with patch.dict(
-                sys.modules,
-                {"torch": torch_module, "transformers": transformers_module},
+            lib.Llama.side_effect = load
+            for report in (
+                "offloaded 3/3 layers to GPU",
+                "CUDA0 model buffer size = 55 MiB\noffloaded 1/3 layers to GPU",
             ):
-                TransformersBackend(
-                    {
-                        "id": "local-test",
-                        "path": str(model_path),
-                        "dtype": "auto",
-                    }
-                )
-
-            _, keyword_arguments = (
-                transformers_module.AutoModelForCausalLM.from_pretrained.call_args
-            )
-            self.assertEqual(keyword_arguments["torch_dtype"], "auto")
+                with self.assertRaises(RuntimeError):
+                    LlamaCppBackend(config)
+            report = "CUDA0 model buffer size = 55 MiB\noffloaded 3/3 layers to GPU"
+            backend = LlamaCppBackend(config)
+            self.assertEqual(lib.Llama.call_args.kwargs["n_gpu_layers"], -1)
+            model.create_chat_completion.return_value = {
+                "choices": [{"message": {"content": " ok "}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+            }
+            settings = GenerationSettings(do_sample=False).runtime_dict()
+            result = backend.generate("system", "user", settings, 123)
+            self.assertEqual(result["generated_text"], "ok")
+            args = model.create_chat_completion.call_args.kwargs
+            self.assertEqual((args["temperature"], args["seed"]), (0, 123))
+            model.n_ctx.return_value = 11
+            with self.assertRaises(ValueError):
+                backend.generate("system", "user", settings, 123)
 
     def test_local_only_environment_is_enforced(self) -> None:
         for name, expected in LOCAL_ONLY_ENVIRONMENT.items():
@@ -371,6 +444,11 @@ except ImportError:
 
 @unittest.skipIf(ray is None, "Ray is not installed")
 class RayIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        worker = patch("ray_local_inference.LocalModelWorker", OfflineWorker)
+        worker.start()
+        self.addCleanup(worker.stop)
+
     def _config(self, model_path: Path) -> LocalInferenceConfig:
         return LocalInferenceConfig(
             models=(
@@ -427,9 +505,7 @@ class RayIntegrationTests(unittest.TestCase):
             previous_run_id = os.environ.get("PROMPTING_PRIORITIES_RUN_ID")
             os.environ["PROMPTING_PRIORITIES_RUN_ID"] = "offline-ray-test"
             try:
-                first = Step_5_1_Run_LLM_Queries(
-                    self._frame(), run_directory, config
-                )
+                first = Step_5_1_Run_LLM_Queries(self._frame(), run_directory, config)
                 self.assertEqual(list(first["llm-query-processed"]), [1] * 6)
                 self.assertEqual(len(set(first["ray-query-id"])), 6)
                 self.assertEqual(list(first.index), list(range(6)))
@@ -445,19 +521,17 @@ class RayIntegrationTests(unittest.TestCase):
                 self.assertEqual(response_count, 6)
                 self.assertEqual(len(telemetry_rows), 6)
                 events = [json.loads(row[0]) for row in telemetry_rows]
-                self.assertGreaterEqual(
-                    len({event["actor_id"] for event in events}), 2
-                )
+                self.assertGreaterEqual(len({event["actor_id"] for event in events}), 2)
                 self.assertLessEqual(max(event["batch_size"] for event in events), 2)
                 for event in events:
                     self.assertNotIn("system_role_prompt", event)
                     self.assertNotIn("user_role_prompt", event)
                     self.assertNotIn("generated_text", event)
 
-                resumed = Step_5_1_Run_LLM_Queries(
-                    self._frame(), run_directory, config
+                resumed = Step_5_1_Run_LLM_Queries(self._frame(), run_directory, config)
+                self.assertEqual(
+                    list(first["ray-query-id"]), list(resumed["ray-query-id"])
                 )
-                self.assertEqual(list(first["ray-query-id"]), list(resumed["ray-query-id"]))
                 with sqlite3.connect(database) as connection:
                     resumed_count = connection.execute(
                         "SELECT COUNT(*) FROM responses"
